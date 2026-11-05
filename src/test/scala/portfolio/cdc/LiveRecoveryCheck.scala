@@ -28,8 +28,9 @@ object LiveRecoveryCheck {
     val phases = ArrayBuffer.empty[ujson.Value]
     val images = ujson.Obj()
     var networkCreated = false
-    var worker: Option[Process] = None
-    var workerLog: Path = directory.resolve("worker.log")
+    case class Worker(process: Process, healthPort: Int, log: Path, clientId: String)
+    val workers = ArrayBuffer.empty[Worker]
+    var worker: Option[Worker] = None
     var generation = 0
     var admin: Option[AdminClient] = None
     var producer: Option[KafkaProducer[String, String]] = None
@@ -70,7 +71,11 @@ object LiveRecoveryCheck {
       }
       require(done, s"Timed out waiting for $label" + last.map(e => s": ${scrub(e.toString)}").getOrElse(""))
     }
-    def passed(label: String): Unit = { phases += ujson.Obj("check" -> label, "status" -> "passed"); println(s"PASS: $label") }
+    def passed(label: String, evidence: ujson.Value = ujson.Null): Unit = {
+      val phase = ujson.Obj("check" -> label, "status" -> "passed")
+      if (evidence != ujson.Null) phase("evidence") = evidence
+      phases += phase; println(s"PASS: $label")
+    }
     def save(error: Option[String] = None): Unit = {
       Files.createDirectories(report.getParent)
       Files.writeString(report, ujson.Obj("scenario" -> "live PostgreSQL/Debezium/Kafka recovery", "javaVersion" -> System.getProperty("java.version"),
@@ -121,25 +126,40 @@ object LiveRecoveryCheck {
       val result = http.send(builder.build(), HttpResponse.BodyHandlers.ofString())
       result.statusCode() -> result.body()
     }
-    def stopWorker(): Unit = worker.foreach { process =>
+    def stop(target: Worker): Unit = {
+      val process = target.process
       if (process.isAlive) { process.destroy(); if (!process.waitFor(15, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor(5, TimeUnit.SECONDS) } }
-      worker = None
+      if (worker.contains(target)) worker = None
     }
-    def startWorker(): Process = {
-      generation += 1; workerLog = directory.resolve(s"worker-$generation.log")
-      val clientProperties = directory.resolve("worker-client.properties")
-      Files.writeString(clientProperties, "session.timeout.ms=10000\nheartbeat.interval.ms=2000\n")
+    def stopWorker(): Unit = worker.foreach(target => stop(target))
+    def startWorker(atPort: Int = healthPort): Worker = {
+      generation += 1
+      val workerLog = directory.resolve(s"worker-$generation.log")
+      val clientId = s"cdc-worker-$generation-$suffix"
+      val clientProperties = directory.resolve(s"worker-$generation.properties")
+      Files.writeString(clientProperties, s"client.id=$clientId\nsession.timeout.ms=10000\nheartbeat.interval.ms=2000\ngroup.protocol=classic\npartition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor\n")
       val builder = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString, "-Xmx256m",
         "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn", "-jar", "target/scala-2.13/cdc-recovery-lab.jar", "kafka")
       val env = builder.environment()
       Seq("JDBC_URL" -> sinkUrl, "DB_USER" -> "demo", "DB_PASSWORD" -> password, "KAFKA_BOOTSTRAP_SERVERS" -> broker,
-        "KAFKA_GROUP_ID" -> group, "KAFKA_TOPIC" -> "customers", "HEALTH_PORT" -> healthPort.toString).foreach { case (key, value) => env.put(key, value) }
+        "KAFKA_GROUP_ID" -> group, "KAFKA_TOPIC" -> "customers", "HEALTH_PORT" -> atPort.toString).foreach { case (key, value) => env.put(key, value) }
       env.put("KAFKA_CLIENT_PROPERTIES", clientProperties.toString)
       val process = builder.redirectErrorStream(true).redirectOutput(workerLog.toFile).start()
-      worker = Some(process); process
+      val started = Worker(process, atPort, workerLog, clientId)
+      workers += started; worker = Some(started); started
     }
-    def metrics(): String = request(s"http://127.0.0.1:$healthPort/metrics")._2
-    def outcomeCount(label: String, count: Long): Boolean = metrics().linesIterator.contains(s"cdc_records_total{outcome=\"$label\"} $count")
+    def outcomeTotal(label: String, target: Worker = worker.get): Long = {
+      val prefix = s"cdc_records_total{outcome=\"$label\"} "
+      request(s"http://127.0.0.1:${target.healthPort}/metrics")._2.linesIterator.find(_.startsWith(prefix)).get.stripPrefix(prefix).toLong
+    }
+    def outcomeCount(label: String, count: Long): Boolean = outcomeTotal(label) == count
+    def groupDescription() = admin.get.describeConsumerGroups(Collections.singletonList(group)).all().get(5, TimeUnit.SECONDS).get(group)
+    def stableAssignments(): Map[String, Set[TopicPartition]] = {
+      val description = groupDescription()
+      require(description.groupState().toString.equalsIgnoreCase("stable"), "group has not stabilized")
+      description.members().asScala.map(member => member.clientId() -> member.assignment().topicPartitions().asScala.toSet).toMap
+    }
+    def health(target: Worker, path: String): Int = request(s"http://127.0.0.1:${target.healthPort}/health/$path")._1
     def caughtUp(): Boolean = checkpoint() == end() && committed().contains(end())
     def publish(value: String): Long = producer.get.send(new ProducerRecord[String, String]("customers", 0, "synthetic", value)).get(5, TimeUnit.SECONDS).offset()
     try {
@@ -201,7 +221,7 @@ object LiveRecoveryCheck {
       require(committed().isEmpty, "first consumer unexpectedly acknowledged its record")
       passed("PostgreSQL commit survives close without a Kafka acknowledgement")
       val running = startWorker()
-      await("actual worker snapshot recovery")(running.isAlive && rows(sinkUrl, false) == rows(sourceUrl, true) && caughtUp())
+      await("actual worker snapshot recovery")(running.process.isAlive && rows(sinkUrl, false) == rows(sourceUrl, true) && caughtUp())
       require(outcomeCount("applied", 1) && outcomeCount("duplicate", 0), "worker did not seek the durable checkpoint")
       passed("packaged Scala worker resumes at the PostgreSQL checkpoint")
 
@@ -224,7 +244,7 @@ object LiveRecoveryCheck {
       stopWorker()
       val beforeRestart = checkpoint()
       await("stopped worker group to become empty", 40) {
-        kafka.describeConsumerGroups(Collections.singletonList(group)).all().get(5, TimeUnit.SECONDS).get(group).state().toString.equalsIgnoreCase("empty")
+        groupDescription().groupState().toString.equalsIgnoreCase("empty")
       }
       kafka.alterConsumerGroupOffsets(group, Collections.singletonMap(tp, new OffsetAndMetadata(0L))).all().get(10, TimeUnit.SECONDS)
       require(committed().contains(0L))
@@ -235,24 +255,60 @@ object LiveRecoveryCheck {
       require(outcomeCount("applied", 1) && outcomeCount("duplicate", 0) && outcomeCount("quarantined", 0))
       passed("actual worker restart ignores a deliberately stale group offset")
 
+      val firstMember = worker.get
+      val secondMember = startWorker(port())
+      val members = Vector(firstMember, secondMember)
+      var assignments = Map.empty[String, Set[TopicPartition]]
+      await("two-member group with exactly one partition owner", 40) {
+        assignments = stableAssignments()
+        members.forall(_.process.isAlive) && assignments.keySet == members.map(_.clientId).toSet &&
+          assignments.values.count(_ == Set(tp)) == 1 && assignments.values.count(_.isEmpty) == 1
+      }
+      // Range assignment may choose either JVM. Observe ownership instead of relying on join order.
+      val owner = members.find(member => assignments(member.clientId).contains(tp)).get
+      val survivor = members.find(_ != owner).get
+      await("owner ready and unassigned member live but unready") {
+        health(owner, "ready") == 200 && health(survivor, "ready") == 503 && health(survivor, "live") == 200 && caughtUp()
+      }
+      val beforeHandoff = checkpoint(); val stateBeforeHandoff = state()
+      val countersBefore = Vector("applied", "duplicate", "quarantined").map(label => label -> outcomeTotal(label, survivor)).toMap
+      owner.process.destroyForcibly() // No shutdown hook or graceful LeaveGroup request.
+      require(owner.process.waitFor(5, TimeUnit.SECONDS), "owned worker did not terminate")
+      worker = Some(survivor)
+      await("survivor assignment after owner session expiry", 40) {
+        survivor.process.isAlive && stableAssignments() == Map(survivor.clientId -> Set(tp)) && health(survivor, "ready") == 200 && caughtUp()
+      }
+      require(checkpoint() == beforeHandoff && state() == stateBeforeHandoff, "handoff changed the quiescent projection/checkpoint")
+      sql(sourceUrl, "UPDATE customers SET tier='handoff' WHERE id='customer-a'")
+      await("new WAL change applied by the surviving member") {
+        survivor.process.isAlive && checkpoint() > beforeHandoff && rows(sinkUrl, false) == rows(sourceUrl, true) &&
+          rows(sinkUrl, false)("customer-a") == "handoff" && caughtUp()
+      }
+      require(outcomeTotal("applied") == countersBefore("applied") + 1 && outcomeTotal("duplicate") == countersBefore("duplicate") &&
+        outcomeTotal("quarantined") == countersBefore("quarantined"), "survivor replayed old records or missed the new WAL change")
+      passed("surviving group member takes over after forced owner termination", ujson.Obj(
+        "membersBefore" -> 2, "partitionOwnersBefore" -> 1, "membersAfter" -> 1, "termination" -> "forced",
+        "nextOffsetBefore" -> beforeHandoff.toString, "nextOffsetAfter" -> checkpoint().toString,
+        "appliedDelta" -> 1, "duplicateDelta" -> 0, "quarantinedDelta" -> 0))
+
       stopWorker()
       val durable = checkpoint(); val beforeRetention = state()
       require(publish("""{"op":"u","after":{"id":"customer-a","tier":"must-not-apply"}}""") == durable)
       kafka.deleteRecords(Collections.singletonMap(tp, RecordsToDelete.beforeOffset(durable + 1))).all().get(10, TimeUnit.SECONDS)
       val refused = startWorker()
-      require(refused.waitFor(30, TimeUnit.SECONDS) && refused.exitValue() != 0, "worker silently reset after retention loss")
-      require(Files.readString(workerLog).contains("durable checkpoint outside retained log"), "worker failed for a different reason")
+      require(refused.process.waitFor(30, TimeUnit.SECONDS) && refused.process.exitValue() != 0, "worker silently reset after retention loss")
+      require(Files.readString(refused.log).contains("durable checkpoint outside retained log"), "worker failed for a different reason")
       require(state() == beforeRetention && committed().contains(durable), "retention refusal changed durable state or acknowledged")
       passed("real retained-log loss fails closed without changing target or offsets")
       save(); println(s"PASS: ${phases.size} live CDC checks; report: $report")
     } catch {
       case NonFatal(error) =>
         save(Some(scrub(error.toString)))
-        if (Files.exists(workerLog)) System.err.println(scrub(Files.readString(workerLog)).takeRight(6000))
+        workers.foreach(target => if (Files.exists(target.log)) System.err.println(s"${target.clientId}: " + scrub(Files.readString(target.log)).takeRight(6000)))
         containers.foreach { case (label, id) => try System.err.println(s"$label: " + scrub(docker("logs", "--tail", "15", id)).takeRight(4000)) catch { case NonFatal(_) => () } }
         throw error
     } finally {
-      stopWorker(); producer.foreach(_.close(Duration.ofSeconds(5))); admin.foreach(_.close(Duration.ofSeconds(5)))
+      workers.foreach(target => stop(target)); producer.foreach(_.close(Duration.ofSeconds(5))); admin.foreach(_.close(Duration.ofSeconds(5)))
       containers.reverseIterator.foreach { case (_, id) => docker("rm", "--force", "--volumes", id) }
       if (networkCreated) docker("network", "rm", network)
       http.close()

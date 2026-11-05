@@ -28,6 +28,8 @@ The initial live run confirmed six phases but administrative offset alteration f
 
 ## Limits
 
+The [5 November handoff extension](adr-group-handoff.md) adds a second subscribed JVM and one forced owner-loss case after the partition is caught up. The following limits still apply to concurrent writes and ownership races.
+
 The experiment uses one table, one Kafka partition, one active sink writer and generated local credentials. It does not establish multi-worker fencing, rebalance races, production TLS/ACL setup, replication-slot disk budgets, failover, throughput or end-to-end atomicity spanning Kafka and PostgreSQL. Initial snapshot consistency is provided by the tested Debezium configuration; the SQL comparisons occur at controlled quiescent checkpoints and are not a general live reconciliation guarantee.
 
 The Compose file and Docker worker image remain distinct deployment surfaces. The runner reuses their source/connector inputs but does not claim to validate their orchestration or image build. Debezium's [PostgreSQL connector documentation](https://debezium.io/documentation/reference/3.0/connectors/postgresql.html) describes the snapshot and pgoutput/WAL path exercised here.
