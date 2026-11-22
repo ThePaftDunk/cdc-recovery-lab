@@ -132,16 +132,17 @@ object LiveRecoveryCheck {
       if (worker.contains(target)) worker = None
     }
     def stopWorker(): Unit = worker.foreach(target => stop(target))
-    def startWorker(atPort: Int = healthPort): Worker = {
+    def startWorker(atPort: Int = healthPort, maxPollMs: Int = 300000, jdbcTimeoutSeconds: Int = 5): Worker = {
       generation += 1
       val workerLog = directory.resolve(s"worker-$generation.log")
       val clientId = s"cdc-worker-$generation-$suffix"
       val clientProperties = directory.resolve(s"worker-$generation.properties")
-      Files.writeString(clientProperties, s"client.id=$clientId\nsession.timeout.ms=10000\nheartbeat.interval.ms=2000\ngroup.protocol=classic\npartition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor\n")
+      Files.writeString(clientProperties, s"client.id=$clientId\nsession.timeout.ms=10000\nheartbeat.interval.ms=2000\nmax.poll.interval.ms=$maxPollMs\ngroup.protocol=classic\npartition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor\n")
       val builder = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString, "-Xmx256m",
         "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn", "-jar", "target/scala-2.13/cdc-recovery-lab.jar", "kafka")
       val env = builder.environment()
-      Seq("JDBC_URL" -> sinkUrl, "DB_USER" -> "demo", "DB_PASSWORD" -> password, "KAFKA_BOOTSTRAP_SERVERS" -> broker,
+      val workerUrl = s"jdbc:postgresql://127.0.0.1:$sinkPort/sink?connectTimeout=2&socketTimeout=$jdbcTimeoutSeconds&ApplicationName=$clientId"
+      Seq("JDBC_URL" -> workerUrl, "DB_USER" -> "demo", "DB_PASSWORD" -> password, "KAFKA_BOOTSTRAP_SERVERS" -> broker,
         "KAFKA_GROUP_ID" -> group, "KAFKA_TOPIC" -> "customers", "HEALTH_PORT" -> atPort.toString).foreach { case (key, value) => env.put(key, value) }
       env.put("KAFKA_CLIENT_PROPERTIES", clientProperties.toString)
       val process = builder.redirectErrorStream(true).redirectOutput(workerLog.toFile).start()
@@ -160,6 +161,21 @@ object LiveRecoveryCheck {
       description.members().asScala.map(member => member.clientId() -> member.assignment().topicPartitions().asScala.toSet).toMap
     }
     def health(target: Worker, path: String): Int = request(s"http://127.0.0.1:${target.healthPort}/health/$path")._1
+    def waitingCheckpoint(target: Worker): Option[(Int, Set[Int])] = jdbc(sinkUrl) { db =>
+      val query = db.prepareStatement("SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity WHERE application_name=? AND state='active' AND wait_event_type='Lock' AND query LIKE 'SELECT next_offset FROM checkpoints%FOR UPDATE'")
+      try {
+        query.setString(1, target.clientId)
+        val result = query.executeQuery()
+        try {
+          if (!result.next()) None
+          else {
+            val blockers = result.getArray(2)
+            try Some(result.getInt(1) -> blockers.getArray.asInstanceOf[Array[AnyRef]].map(_.asInstanceOf[Number].intValue()).toSet)
+            finally blockers.free()
+          }
+        } finally result.close()
+      } finally query.close()
+    }
     def caughtUp(): Boolean = checkpoint() == end() && committed().contains(end())
     def publish(value: String): Long = producer.get.send(new ProducerRecord[String, String]("customers", 0, "synthetic", value)).get(5, TimeUnit.SECONDS).offset()
     try {
@@ -290,6 +306,67 @@ object LiveRecoveryCheck {
         "membersBefore" -> 2, "partitionOwnersBefore" -> 1, "membersAfter" -> 1, "termination" -> "forced",
         "nextOffsetBefore" -> beforeHandoff.toString, "nextOffsetAfter" -> checkpoint().toString,
         "appliedDelta" -> 1, "duplicateDelta" -> 0, "quarantinedDelta" -> 0))
+
+      stopWorker()
+      await("group empty before blocked-write experiment", 40)(groupDescription().groupState().toString.equalsIgnoreCase("empty"))
+      val blockedMembers = Vector(startWorker(port(), 10000, 90), startWorker(port(), 10000, 90))
+      await("two fresh members before blocking the owner", 40) {
+        assignments = stableAssignments()
+        blockedMembers.forall(_.process.isAlive) && assignments.keySet == blockedMembers.map(_.clientId).toSet &&
+          assignments.values.count(_ == Set(tp)) == 1 && assignments.values.count(_.isEmpty) == 1
+      }
+      val oldOwner = blockedMembers.find(member => assignments(member.clientId).contains(tp)).get
+      val newOwner = blockedMembers.find(_ != oldOwner).get
+      await("fresh owner ready before checkpoint lock")(health(oldOwner, "ready") == 200 && health(newOwner, "live") == 200 && caughtUp())
+      val beforeBlocked = checkpoint(); val projectionBeforeBlocked = rows(sinkUrl, false)
+      val blockedCounters = Vector("applied", "duplicate", "quarantined").map(label => label -> outcomeTotal(label, newOwner)).toMap
+      val blocker = DriverManager.getConnection(sinkUrl, "demo", password)
+      try {
+        blocker.setAutoCommit(false)
+        val lock = blocker.prepareStatement("SELECT next_offset FROM checkpoints WHERE source_topic=? AND source_partition=? FOR UPDATE")
+        try {
+          lock.setQueryTimeout(5); lock.setString(1, tp.topic()); lock.setInt(2, tp.partition())
+          val result = lock.executeQuery()
+          try require(result.next() && result.getLong(1) == beforeBlocked, "checkpoint changed before acquiring the test lock") finally result.close()
+        } finally lock.close()
+        val statement = blocker.createStatement()
+        val blockerPid = try {
+          val result = statement.executeQuery("SELECT pg_backend_pid()")
+          try { require(result.next()); result.getInt(1) } finally result.close()
+        } finally statement.close()
+        sql(sourceUrl, "UPDATE customers SET tier='blocked-write' WHERE id='customer-a'")
+        await("old owner waiting for the held checkpoint row", 20) {
+          oldOwner.process.isAlive && waitingCheckpoint(oldOwner).exists(_._2.contains(blockerPid))
+        }
+        await("partition reassigned while both JDBC writers remain blocked", 40) {
+          val oldWait = waitingCheckpoint(oldOwner)
+          val newWait = waitingCheckpoint(newOwner)
+          oldOwner.process.isAlive && newOwner.process.isAlive && stableAssignments() == Map(newOwner.clientId -> Set(tp)) &&
+            oldWait.exists(_._2.contains(blockerPid)) && newWait.exists(wait => oldWait.exists(old => wait._2.contains(old._1)))
+        }
+        // Do not call the synchronized sink/health helpers while the workers wait for JDBC.
+        require(rows(sinkUrl, false) == projectionBeforeBlocked && committed().contains(beforeBlocked) && end() == beforeBlocked + 1,
+          "a blocked writer changed the projection or acknowledged before the lock was released")
+      } finally { try blocker.rollback() finally blocker.close() }
+      worker = Some(newOwner)
+      require(oldOwner.process.waitFor(20, TimeUnit.SECONDS) && oldOwner.process.exitValue() != 0, "stale member did not fail its acknowledgement")
+      require(Files.readString(oldOwner.log).contains("CommitFailedException"), "old member exited for a different reason")
+      await("new owner acknowledges the row committed by its stale predecessor") {
+        newOwner.process.isAlive && rows(sinkUrl, false) == rows(sourceUrl, true) && rows(sinkUrl, false)("customer-a") == "blocked-write" && caughtUp()
+      }
+      require(checkpoint() == beforeBlocked + 1 && outcomeTotal("applied") == blockedCounters("applied") &&
+        outcomeTotal("duplicate") == blockedCounters("duplicate") + 1 && outcomeTotal("quarantined") == blockedCounters("quarantined"),
+        "checkpoint serialization did not turn the new owner's replay into a duplicate")
+      sql(sourceUrl, "UPDATE customers SET tier='after-block' WHERE id='customer-a'")
+      await("new owner continues after serialized replay") {
+        newOwner.process.isAlive && rows(sinkUrl, false) == rows(sourceUrl, true) && rows(sinkUrl, false)("customer-a") == "after-block" && caughtUp()
+      }
+      require(checkpoint() == beforeBlocked + 2 && outcomeTotal("applied") == blockedCounters("applied") + 1 &&
+        outcomeTotal("duplicate") == blockedCounters("duplicate") + 1 && outcomeTotal("quarantined") == blockedCounters("quarantined"))
+      passed("blocked stale writer commits after reassignment; checkpoint serializes replay", ujson.Obj(
+        "blockedWritersAtReassignment" -> 2, "oldProcessAliveAfterReassignment" -> true, "staleAcknowledgementRejected" -> true,
+        "oldDatabaseWriteFenced" -> false, "nextOffsetBefore" -> beforeBlocked.toString, "nextOffsetAfter" -> checkpoint().toString,
+        "survivorAppliedDelta" -> 1, "survivorDuplicateDelta" -> 1, "survivorQuarantinedDelta" -> 0))
 
       stopWorker()
       val durable = checkpoint(); val beforeRetention = state()
