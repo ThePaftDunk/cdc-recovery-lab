@@ -369,6 +369,8 @@ object LiveRecoveryCheck {
         "survivorAppliedDelta" -> 1, "survivorDuplicateDelta" -> 1, "survivorQuarantinedDelta" -> 0))
 
       stopWorker()
+      val epochEvidence = OwnershipEpochProbe.run(s"jdbc:postgresql://127.0.0.1:$sinkPort/sink?connectTimeout=2&socketTimeout=30", "demo", password)
+      passed("test-only ownership epoch rejects stale writes after database claim commit", epochEvidence)
       val durable = checkpoint(); val beforeRetention = state()
       require(publish("""{"op":"u","after":{"id":"customer-a","tier":"must-not-apply"}}""") == durable)
       kafka.deleteRecords(Collections.singletonMap(tp, RecordsToDelete.beforeOffset(durable + 1))).all().get(10, TimeUnit.SECONDS)
