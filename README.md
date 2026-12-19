@@ -52,6 +52,16 @@ The guarantee is idempotent application by topic/partition/offset into this data
 
 Replaying the same file produces six duplicates. The fixture wrapper uses string offsets so 64-bit values survive JSON parsing. Debezium values may be schema wrapped or schema free. Supported operations: `r`, `c`, `u`, `d`, plus null tombstones. This example supports one table with string primary keys named `id`. Numeric/composite keys, schema migrations, transaction boundary events, and multiple source tables need an explicit extension.
 
+## Inspect proposed managed metadata
+
+The standalone `preflight` command checks pre-existing metadata in an explicit PostgreSQL namespace. Supply `JDBC_URL`, `DB_USER` and the reader credential in `DB_PASSWORD`, then run:
+
+```sh
+java -jar target/scala-2.13/cdc-recovery-lab.jar preflight cdc_managed 7aeaf029-cb36-4bf3-9db5-4cf5595d7104
+```
+
+Use the intended source lineage UUID rather than the illustrative value above. Exactly one row in `cdc_managed.schema_metadata` must have metadata `format_version` 1 and that `source_lineage`. Exit 0 emits matching metadata with `runtimeReady: false`; exit 2 emits a controlled refusal reason. Missing/inaccessible relations, extra or empty rows, unsupported formats and lineage mismatches refuse. The command uses a read-only transaction, creates no legacy sink and starts no Kafka consumer. It is a diagnostic for the proposed managed namespace; the converter and worker startup guard are still pending. See the [metadata contract and limits](docs/adr-metadata-preflight.md).
+
 ## Real PostgreSQL → Debezium → Kafka → PostgreSQL setup
 
 ```sh
@@ -93,9 +103,11 @@ GitHub Actions repeats the live check with JDK 21 and uploads the report. See [t
 
 The [blocked-write decision](docs/adr-blocked-write-handoff.md) and [observed overlap](docs/development-2026-11-22.md) document a late database commit after Kafka reassignment. PostgreSQL activity and blocking sessions establish the overlap. The old worker fails its Kafka acknowledgement; the new owner skips the committed event as a duplicate and continues. The report explicitly records that the old database write was not fenced.
 
-An additional live phase runs a [test-only PostgreSQL ownership epoch prototype](docs/adr-database-ownership.md), bringing the report to eleven phases. It checks token revocation after a database claim commits, rollback of guarded projection/checkpoint changes, and a new claim waiting for an in-flight guarded write. It uses an isolated schema in the owned sink database and is not wired into the production worker. The [observed result](docs/development-2026-12-06.md) explains why this database boundary differs from Kafka reassignment.
+An additional live phase runs a [test-only PostgreSQL ownership epoch prototype](docs/adr-database-ownership.md). It checks token revocation after a database claim commits, rollback of guarded projection/checkpoint changes, and a new claim waiting for an in-flight guarded write. It uses an isolated schema in the owned sink database and is not wired into the production worker. The [observed result](docs/development-2026-12-06.md) explains why this database boundary differs from Kafka reassignment.
 
-A second [test-only SQL probe](docs/adr-legacy-writer-cutover.md) brings the report to twelve phases. It observes an already-written legacy transaction commit after privilege revocation, a table-lock barrier waiting for that transaction, and later writes rejected on existing and fresh connections. `NOLOGIN` blocks a fresh login while an existing session remains connected. The [cutover walkthrough](docs/development-2026-12-15.md) explains the proposed maintenance window and explicit session drain. The runtime migration is not implemented.
+A second [test-only SQL probe](docs/adr-legacy-writer-cutover.md) models legacy-role retirement. It observes an already-written legacy transaction commit after privilege revocation, a table-lock barrier waiting for that transaction, and later writes rejected on existing and fresh connections. `NOLOGIN` blocks a fresh login while an existing session remains connected. The [cutover walkthrough](docs/development-2026-12-15.md) explains the proposed maintenance window and explicit session drain. The runtime migration is not implemented.
+
+A packaged metadata CLI phase adds thirteen child-process calls: eleven refusals, a matching metadata result and a server read-only witness even with JDBC `readOnlyMode=ignore`. It uses a metadata SELECT-only login, checks unchanged metadata and legacy state, and verifies that no `.data` sink directory is created. The [session walkthrough](docs/development-2026-12-19.md) records the evidence.
 
 ## Tests and operating limits
 
@@ -106,7 +118,7 @@ Eight tests cover transaction rollback, persistent restart, duplicate/stale offs
 java -jar target/scala-2.13/cdc-recovery-lab.jar demo
 ```
 
-The default tests use H2 and synthetic records. The separate Scala live runner includes ten recovery checks plus two SQL prototypes (ownership epochs and legacy-role cutover) against real PostgreSQL, Debezium and Kafka, including the assembled worker in fresh JVMs, a forced-exit handoff and one ordered overlap between blocked JDBC writers. The runner reuses the connector configuration and source SQL. The Compose bundle itself, worker Docker image build, Kubernetes rollout, arbitrary writer interleavings and database ownership fencing remain separate work. Both handoff experiments use the classic protocol and Range assignor. The blocked-write experiment demonstrates a late database commit after Kafka ownership loss; the production sink implements no fencing token. These checks do not establish production capacity or an SLO.
+The default tests use H2 and synthetic records. The separate Scala live runner includes thirteen phases: ten recovery checks, two SQL prototypes (ownership epochs and legacy-role cutover), and the packaged metadata CLI checks against real PostgreSQL, Debezium and Kafka, including the assembled worker in fresh JVMs, a forced-exit handoff and one ordered overlap between blocked JDBC writers. The runner reuses the connector configuration and source SQL. The Compose bundle itself, worker Docker image build, Kubernetes rollout, arbitrary writer interleavings and database ownership fencing remain separate work. Both handoff experiments use the classic protocol and Range assignor. The blocked-write experiment demonstrates a late database commit after Kafka ownership loss; the production sink implements no fencing token. These checks do not establish production capacity or an SLO.
 
 Scale is deliberately conservative: one in-flight transaction per process, one connection, per-record acknowledgement. Increase concurrency only while preserving per-partition order and introduce partition ownership fencing before distributing write execution. Keep an entity on the same partition; changing partition counts or reusing a topic name requires a migration/lineage strategy. Quarantine retains raw records and needs access control and retention policy. Fixing a quarantined record requires an audited repair at a new offset or a snapshot rebuild; replaying its old offset is intentionally skipped.
 

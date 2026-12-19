@@ -27,6 +27,7 @@ object Main {
         println(ujson.Obj("outcomes" -> ujson.Obj.from(outcomes.map { case (label, count) => label -> ujson.Str(count.toString) })).render(indent = 2))
       } finally sink.close()
     case "inspect" => val sink = configuredSink(); try println(sink.snapshot().render(indent = 2)) finally sink.close()
+    case "preflight" => sys.exit(MetadataPreflight.cli(args.drop(1)))
     case "kafka" => kafka()
     case other => throw new IllegalArgumentException(s"unknown mode: $other")
   }
