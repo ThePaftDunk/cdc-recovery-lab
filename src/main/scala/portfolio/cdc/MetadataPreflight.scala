@@ -1,6 +1,6 @@
 package portfolio.cdc
 
-import java.sql.{DriverManager, SQLException}
+import java.sql.{Connection, DriverManager, SQLException}
 import java.util.{Properties, UUID}
 
 /** Read-only metadata diagnostic. It neither migrates a sink nor enables the epoch protocol. */
@@ -12,16 +12,25 @@ object MetadataPreflight {
     else Some(UUID.fromString(value))
   }
 
-  def check(url: String, user: String, password: String, schema: String, expectedLineage: String): ujson.Value = {
+  private[cdc] def target(url: String, schema: String, expectedLineage: String): UUID = {
     if (!schema.matches("[a-z][a-z0-9_]{0,62}")) refuse("invalid-schema-name")
     val expected = lineage(expectedLineage).getOrElse(refuse("invalid-expected-lineage"))
     if (!url.startsWith("jdbc:postgresql:")) refuse("postgresql-url-required")
+    expected
+  }
+
+  private[cdc] def connect(url: String, user: String, password: String): Connection = {
     val properties = new Properties()
     properties.setProperty("user", user); properties.setProperty("password", password)
     properties.setProperty("connectTimeout", "3"); properties.setProperty("socketTimeout", "10")
     Class.forName("org.postgresql.Driver")
+    DriverManager.getConnection(url, properties)
+  }
+
+  def check(url: String, user: String, password: String, schema: String, expectedLineage: String): ujson.Value = {
+    val expected = target(url, schema, expectedLineage)
     try {
-      val db = DriverManager.getConnection(url, properties)
+      val db = connect(url, user, password)
       try {
         db.setAutoCommit(false); db.setReadOnly(true)
         val mode = db.createStatement()

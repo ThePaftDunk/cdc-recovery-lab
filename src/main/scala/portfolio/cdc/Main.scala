@@ -28,6 +28,7 @@ object Main {
       } finally sink.close()
     case "inspect" => val sink = configuredSink(); try println(sink.snapshot().render(indent = 2)) finally sink.close()
     case "preflight" => sys.exit(MetadataPreflight.cli(args.drop(1)))
+    case "init-metadata" => sys.exit(MetadataBootstrap.cli(args.drop(1)))
     case "kafka" => kafka()
     case other => throw new IllegalArgumentException(s"unknown mode: $other")
   }
