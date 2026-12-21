@@ -62,6 +62,16 @@ java -jar target/scala-2.13/cdc-recovery-lab.jar preflight cdc_managed 7aeaf029-
 
 Use the intended source lineage UUID rather than the illustrative value above. Exactly one row in `cdc_managed.schema_metadata` must have metadata `format_version` 1 and that `source_lineage`. Exit 0 emits matching metadata with `runtimeReady: false`; exit 2 emits a controlled refusal reason. Missing/inaccessible relations, extra or empty rows, unsupported formats and lineage mismatches refuse. The command uses a read-only transaction, creates no legacy sink and starts no Kafka consumer. It is a diagnostic for the proposed managed namespace; the converter and worker startup guard are still pending. See the [metadata contract and limits](docs/adr-metadata-preflight.md).
 
+## Initialize a new metadata namespace
+
+With an explicit PostgreSQL `JDBC_URL`, migration identity in `DB_USER` and its credential in `DB_PASSWORD`, initialize a fresh namespace:
+
+```sh
+java -jar target/scala-2.13/cdc-recovery-lab.jar init-metadata cdc_managed 7aeaf029-cb36-4bf3-9db5-4cf5595d7104
+```
+
+Supply the intended lineage UUID rather than the example. Schema creation, constrained metadata and the initial row commit together. Existing namespaces refuse with exit 2, including empty namespaces and repeated requests for the same lineage. Success returns `initialized: true` and `runtimeReady: false`: data/authority tables, conversion and worker integration remain pending. An uncertain commit requires inspection with `preflight`; the initializer never resets or relabels existing state. See the [bootstrap decision and limits](docs/adr-metadata-bootstrap.md).
+
 ## Real PostgreSQL → Debezium → Kafka → PostgreSQL setup
 
 ```sh
@@ -109,6 +119,8 @@ A second [test-only SQL probe](docs/adr-legacy-writer-cutover.md) models legacy-
 
 A packaged metadata CLI phase adds thirteen child-process calls: eleven refusals, a matching metadata result and a server read-only witness even with JDBC `readOnlyMode=ignore`. It uses a metadata SELECT-only login, checks unchanged metadata and legacy state, and verifies that no `.data` sink directory is created. The [session walkthrough](docs/development-2026-12-19.md) records the evidence.
 
+The initializer phase adds eleven packaged CLI calls (ten initialization requests and a preflight), an injected rollback after all DDL/data writes, and constraint checks. It checks refusal of existing namespaces, unchanged legacy state and one published result from two competing initializer processes. The [bootstrap walkthrough](docs/development-2026-12-21.md) distinguishes this metadata scaffold from a full managed sink.
+
 ## Tests and operating limits
 
 Eight tests cover transaction rollback, persistent restart, duplicate/stale offsets, poison rollback, delete/tombstone handling, partition independence, invalid envelopes, and retention/truncation refusal. The packaged jar is also exercised by CI:
@@ -118,7 +130,7 @@ Eight tests cover transaction rollback, persistent restart, duplicate/stale offs
 java -jar target/scala-2.13/cdc-recovery-lab.jar demo
 ```
 
-The default tests use H2 and synthetic records. The separate Scala live runner includes thirteen phases: ten recovery checks, two SQL prototypes (ownership epochs and legacy-role cutover), and the packaged metadata CLI checks against real PostgreSQL, Debezium and Kafka, including the assembled worker in fresh JVMs, a forced-exit handoff and one ordered overlap between blocked JDBC writers. The runner reuses the connector configuration and source SQL. The Compose bundle itself, worker Docker image build, Kubernetes rollout, arbitrary writer interleavings and database ownership fencing remain separate work. Both handoff experiments use the classic protocol and Range assignor. The blocked-write experiment demonstrates a late database commit after Kafka ownership loss; the production sink implements no fencing token. These checks do not establish production capacity or an SLO.
+The default tests use H2 and synthetic records. The separate Scala live runner includes fourteen phases: ten recovery checks, two SQL prototypes (ownership epochs and legacy-role cutover), and the packaged metadata preflight/initializer checks against real PostgreSQL, Debezium and Kafka, including the assembled worker in fresh JVMs, a forced-exit handoff and one ordered overlap between blocked JDBC writers. The runner reuses the connector configuration and source SQL. The Compose bundle itself, worker Docker image build, Kubernetes rollout, arbitrary writer interleavings and database ownership fencing remain separate work. Both handoff experiments use the classic protocol and Range assignor. The blocked-write experiment demonstrates a late database commit after Kafka ownership loss; the production sink implements no fencing token. These checks do not establish production capacity or an SLO.
 
 Scale is deliberately conservative: one in-flight transaction per process, one connection, per-record acknowledgement. Increase concurrency only while preserving per-partition order and introduce partition ownership fencing before distributing write execution. Keep an entity on the same partition; changing partition counts or reusing a topic name requires a migration/lineage strategy. Quarantine retains raw records and needs access control and retention policy. Fixing a quarantined record requires an audited repair at a new offset or a snapshot rebuild; replaying its old offset is intentionally skipped.
 
